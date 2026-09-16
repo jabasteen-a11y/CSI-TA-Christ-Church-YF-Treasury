@@ -223,6 +223,48 @@ function doGet(e) {
       return jsonOut_({ ok: true, data: entries });
     }
 
+    // Fetches each billed expense's file from Drive (as a thumbnail/image
+    // blob, base64-encoded) so the frontend can embed them into a single
+    // "PDF with Bills" download. Done server-side because Drive's file
+    // content isn't reachable from the browser due to CORS.
+    if (action === 'eventBillBlobs') {
+      const s = getOrCreateSheet_(SHEET_EVENT_ENTRIES, EVENT_ENTRY_HEADERS);
+      const all = sheetToObjects_(s);
+      const billed = all
+        .filter(r => r.EventID === e.parameter.eventId && r.Type === 'Expense' && r.BillFileUrl)
+        .sort((a, b) => new Date(a.Date) - new Date(b.Date));
+
+      const bills = billed.map(r => {
+        const base = { date: r.Date, description: r.Description || '', amount: r.Amount, url: r.BillFileUrl };
+        try {
+          const match = String(r.BillFileUrl).match(/[-\w]{25,}/);
+          if (!match) return Object.assign(base, { error: true });
+          const file = DriveApp.getFileById(match[0]);
+
+          let blob = null;
+          try {
+            blob = file.getThumbnail(); // works for images and PDFs (first page)
+          } catch (thumbErr) {
+            blob = null;
+          }
+          if (!blob) {
+            const mt = file.getMimeType();
+            if (mt && mt.indexOf('image/') === 0) blob = file.getBlob();
+          }
+          if (!blob) return Object.assign(base, { error: true });
+
+          return Object.assign(base, {
+            mimeType: blob.getContentType(),
+            base64: Utilities.base64Encode(blob.getBytes())
+          });
+        } catch (err) {
+          return Object.assign(base, { error: true });
+        }
+      });
+
+      return jsonOut_({ ok: true, data: bills });
+    }
+
     // default: everything the dashboard needs in one call
     const eventsSheet = getOrCreateSheet_(SHEET_EVENTS, EVENT_HEADERS);
     return jsonOut_({

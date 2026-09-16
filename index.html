@@ -485,6 +485,7 @@
             <button class="btn secondary no-print" id="event-print-btn" type="button">Print</button>
             <button class="btn secondary no-print" id="event-xlsx-btn" type="button">Download XLSX</button>
             <button class="btn secondary no-print" id="event-pdf-btn" type="button">Download PDF</button>
+            <button class="btn secondary no-print" id="event-pdf-bills-btn" type="button">Download PDF with Bills</button>
           </div>
         </div>
 
@@ -587,11 +588,23 @@
             </thead>
             <tbody id="statement-body"></tbody>
             <tfoot>
-              <tr style="font-weight:700;border-top:3px double var(--ink);">
+              <tr style="font-weight:700;border-top:2px solid var(--ink);">
                 <td colspan="2">Total</td>
                 <td class="num" id="statement-total-income">₹ 0</td>
                 <td colspan="2">Total</td>
                 <td class="num" id="statement-total-expense">₹ 0</td>
+              </tr>
+              <tr id="statement-balance-row">
+                <td colspan="2" id="statement-balance-label-income"></td>
+                <td class="num" id="statement-balance-amount-income"></td>
+                <td colspan="2" id="statement-balance-label-expense"></td>
+                <td class="num" id="statement-balance-amount-expense"></td>
+              </tr>
+              <tr style="font-weight:700;border-top:3px double var(--ink);">
+                <td colspan="2">Grand Total</td>
+                <td class="num" id="statement-grandtotal-income">₹ 0</td>
+                <td colspan="2">Grand Total</td>
+                <td class="num" id="statement-grandtotal-expense">₹ 0</td>
               </tr>
             </tfoot>
           </table>
@@ -1284,17 +1297,28 @@ function buildStatementData(entries) {
   const totalIncome = incomeEntries.reduce((s, e) => s + e.amount, 0);
   const totalExpense = expenseEntries.reduce((s, e) => s + e.amount, 0);
 
-  const incomeRows = [...incomeEntries];
-  const expenseRows = [...expenseEntries];
-
+  // Balance now lives below each column's Total (not mixed into the entry
+  // rows), followed by a Grand Total that folds it back in. balanceSide
+  // says which column ('income' or 'expense') the balance line belongs on.
+  let balanceSide = null, balanceLabel = '', balanceAmount = 0;
   if (totalIncome > totalExpense) {
-    expenseRows.push({ date: '', description: 'Balance (unspent, carried forward)', amount: totalIncome - totalExpense, balancing: true });
+    balanceSide = 'expense';
+    balanceLabel = 'Balance (unspent, carried forward)';
+    balanceAmount = totalIncome - totalExpense;
   } else if (totalExpense > totalIncome) {
-    incomeRows.push({ date: '', description: 'Balance (shortfall, needs reimbursement)', amount: totalExpense - totalIncome, balancing: true });
+    balanceSide = 'income';
+    balanceLabel = 'Balance (shortfall, needs reimbursement)';
+    balanceAmount = totalExpense - totalIncome;
   }
 
   const grandTotal = Math.max(totalIncome, totalExpense);
-  return { incomeRows, expenseRows, grandTotal, totalIncome, totalExpense };
+  return {
+    incomeRows: incomeEntries,
+    expenseRows: expenseEntries,
+    totalIncome, totalExpense,
+    balanceSide, balanceLabel, balanceAmount,
+    grandTotal
+  };
 }
 
 function renderStatementPreview(ev, entries) {
@@ -1317,8 +1341,26 @@ function renderStatementPreview(ev, entries) {
     </tr>`;
   }
   document.getElementById('statement-body').innerHTML = rowsHtml;
-  document.getElementById('statement-total-income').textContent = formatINR(data.grandTotal);
-  document.getElementById('statement-total-expense').textContent = formatINR(data.grandTotal);
+  document.getElementById('statement-total-income').textContent = formatINR(data.totalIncome);
+  document.getElementById('statement-total-expense').textContent = formatINR(data.totalExpense);
+
+  const balRow = document.getElementById('statement-balance-row');
+  const balLabelInc = document.getElementById('statement-balance-label-income');
+  const balAmtInc = document.getElementById('statement-balance-amount-income');
+  const balLabelExp = document.getElementById('statement-balance-label-expense');
+  const balAmtExp = document.getElementById('statement-balance-amount-expense');
+  if (data.balanceSide) {
+    balRow.style.display = '';
+    balLabelInc.textContent = data.balanceSide === 'income' ? data.balanceLabel : '';
+    balAmtInc.textContent = data.balanceSide === 'income' ? formatINR(data.balanceAmount) : '';
+    balLabelExp.textContent = data.balanceSide === 'expense' ? data.balanceLabel : '';
+    balAmtExp.textContent = data.balanceSide === 'expense' ? formatINR(data.balanceAmount) : '';
+  } else {
+    balRow.style.display = 'none';
+  }
+
+  document.getElementById('statement-grandtotal-income').textContent = formatINR(data.grandTotal);
+  document.getElementById('statement-grandtotal-expense').textContent = formatINR(data.grandTotal);
 }
 
 
@@ -1489,7 +1531,14 @@ document.getElementById('event-xlsx-btn').addEventListener('click', () => {
       exp ? exp.amount : ''
     ]);
   }
-  aoa.push(['', 'TOTAL', data.grandTotal, '', 'TOTAL', data.grandTotal]);
+  aoa.push(['', 'TOTAL', data.totalIncome, '', 'TOTAL', data.totalExpense]);
+  if (data.balanceSide) {
+    aoa.push([
+      '', data.balanceSide === 'income' ? data.balanceLabel : '', data.balanceSide === 'income' ? data.balanceAmount : '',
+      '', data.balanceSide === 'expense' ? data.balanceLabel : '', data.balanceSide === 'expense' ? data.balanceAmount : ''
+    ]);
+  }
+  aoa.push(['', 'GRAND TOTAL', data.grandTotal, '', 'GRAND TOTAL', data.grandTotal]);
 
   const ws = XLSX.utils.aoa_to_sheet(aoa);
   ws['!cols'] = [{ wch: 12 }, { wch: 30 }, { wch: 14 }, { wch: 12 }, { wch: 30 }, { wch: 14 }];
@@ -1504,11 +1553,12 @@ document.getElementById('event-xlsx-btn').addEventListener('click', () => {
   XLSX.writeFile(wb, safeFileSlug(ev.Name) + '_Statement.xlsx');
 });
 
-document.getElementById('event-pdf-btn').addEventListener('click', () => {
-  const ev = STATE.currentStatementEvent;
-  const data = STATE.currentStatementData;
-  if (!ev || !data) return;
-
+/**
+ * Builds (but does not save) the jsPDF statement document — shared by the
+ * plain "Download PDF" button and the "Download PDF with Bills" button,
+ * which appends bill pages to this same doc before saving.
+ */
+function buildStatementPdfDoc(ev, data) {
   const { jsPDF } = window.jspdf;
   const doc = new jsPDF({ orientation: 'landscape' });
   doc.setFontSize(14);
@@ -1531,7 +1581,20 @@ document.getElementById('event-pdf-btn').addEventListener('click', () => {
       exp ? Number(exp.amount).toLocaleString('en-IN') : ''
     ]);
   }
-  const totalStr = 'Rs. ' + Number(data.grandTotal).toLocaleString('en-IN');
+
+  const totalIncomeStr = 'Rs. ' + Number(data.totalIncome).toLocaleString('en-IN');
+  const totalExpenseStr = 'Rs. ' + Number(data.totalExpense).toLocaleString('en-IN');
+  const grandTotalStr = 'Rs. ' + Number(data.grandTotal).toLocaleString('en-IN');
+
+  const foot = [['', 'TOTAL', totalIncomeStr, '', 'TOTAL', totalExpenseStr]];
+  if (data.balanceSide) {
+    const balStr = 'Rs. ' + Number(data.balanceAmount).toLocaleString('en-IN');
+    foot.push([
+      '', data.balanceSide === 'income' ? data.balanceLabel : '', data.balanceSide === 'income' ? balStr : '',
+      '', data.balanceSide === 'expense' ? data.balanceLabel : '', data.balanceSide === 'expense' ? balStr : ''
+    ]);
+  }
+  foot.push(['', 'GRAND TOTAL', grandTotalStr, '', 'GRAND TOTAL', grandTotalStr]);
 
   doc.autoTable({
     startY: 27,
@@ -1541,12 +1604,87 @@ document.getElementById('event-pdf-btn').addEventListener('click', () => {
       ['Date', 'Description', 'Amount (Rs.)', 'Date', 'Description', 'Amount (Rs.)']
     ],
     body: body,
-    foot: [['', 'TOTAL', totalStr, '', 'TOTAL', totalStr]],
+    foot: foot,
     styles: { fontSize: 9 },
     footStyles: { fillColor: [245, 241, 230], textColor: [27, 42, 68], fontStyle: 'bold' }
   });
 
+  return doc;
+}
+
+document.getElementById('event-pdf-btn').addEventListener('click', () => {
+  const ev = STATE.currentStatementEvent;
+  const data = STATE.currentStatementData;
+  if (!ev || !data) return;
+  const doc = buildStatementPdfDoc(ev, data);
   doc.save(safeFileSlug(ev.Name) + '_Statement.pdf');
+});
+
+/** Loads a data URL into an <img> just to read its natural pixel size. */
+function getImageDimensions_(dataUrl) {
+  return new Promise((resolve, reject) => {
+    const img = new Image();
+    img.onload = () => resolve({ width: img.naturalWidth, height: img.naturalHeight });
+    img.onerror = reject;
+    img.src = dataUrl;
+  });
+}
+
+document.getElementById('event-pdf-bills-btn').addEventListener('click', async () => {
+  const ev = STATE.currentStatementEvent;
+  const data = STATE.currentStatementData;
+  if (!ev || !data) return;
+
+  const btn = document.getElementById('event-pdf-bills-btn');
+  const originalText = btn.textContent;
+  btn.textContent = 'Preparing…';
+  btn.disabled = true;
+
+  try {
+    const doc = buildStatementPdfDoc(ev, data);
+
+    const res = await apiGet('eventBillBlobs', { eventId: CURRENT_EVENT_ID });
+    const bills = res.ok ? (res.data || []) : [];
+
+    for (const bill of bills) {
+      doc.addPage('a4', 'portrait');
+      const pageW = doc.internal.pageSize.getWidth();
+      const pageH = doc.internal.pageSize.getHeight();
+
+      doc.setFontSize(11);
+      const meta = 'Bill · ' + (bill.date ? formatDate(bill.date) : '') + ' — ' +
+        (bill.description || 'Expense') + ' — Rs. ' + Number(bill.amount || 0).toLocaleString('en-IN');
+      doc.text(meta, 14, 15);
+
+      if (bill.base64 && !bill.error) {
+        const format = (bill.mimeType && bill.mimeType.indexOf('png') !== -1) ? 'PNG' : 'JPEG';
+        const dataUrl = `data:${bill.mimeType};base64,${bill.base64}`;
+        try {
+          const dims = await getImageDimensions_(dataUrl);
+          const maxW = pageW - 28;
+          const maxH = pageH - 30;
+          const scale = Math.min(maxW / dims.width, maxH / dims.height, 1);
+          const w = dims.width * scale;
+          const h = dims.height * scale;
+          const x = (pageW - w) / 2;
+          doc.addImage(dataUrl, format, x, 24, w, h);
+        } catch (imgErr) {
+          doc.setFontSize(10);
+          doc.text('Preview unavailable for this bill. View original: ' + (bill.url || ''), 14, 30);
+        }
+      } else {
+        doc.setFontSize(10);
+        doc.text('Preview unavailable for this bill. View original: ' + (bill.url || ''), 14, 30);
+      }
+    }
+
+    doc.save(safeFileSlug(ev.Name) + '_Statement_with_Bills.pdf');
+  } catch (err) {
+    alert('Could not build the PDF with bills: ' + err.message);
+  } finally {
+    btn.textContent = originalText;
+    btn.disabled = false;
+  }
 });
 
 document.querySelector('[data-tab="events"]').addEventListener('click', () => {
