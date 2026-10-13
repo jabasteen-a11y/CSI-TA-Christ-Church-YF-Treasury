@@ -184,6 +184,11 @@
   .statement-table th.num, .statement-table td.num{text-align:right;font-family:'IBM Plex Mono',monospace;}
   .statement-table th:nth-child(3), .statement-table td:nth-child(3){border-right:2px solid var(--line);}
   .statement-table tfoot td{font-family:'IBM Plex Mono',monospace;}
+  @media print{
+    .statement-table thead{display:table-header-group;}
+    .statement-table tfoot{display:table-row-group;}
+    .statement-table tfoot tr{page-break-inside:avoid;break-inside:avoid;}
+  }
 
   .print-bills{display:none;}
 
@@ -1605,6 +1610,8 @@ function buildStatementPdfDoc(ev, data) {
     ],
     body: body,
     foot: foot,
+    showHead: 'everyPage',
+    showFoot: 'lastPage',
     styles: { fontSize: 9 },
     footStyles: { fillColor: [245, 241, 230], textColor: [27, 42, 68], fontStyle: 'bold' }
   });
