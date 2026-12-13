@@ -109,20 +109,57 @@ function saveBillFile_(base64Data, fileName, mimeType) {
 }
 
 /**
- * Moves a previously-uploaded bill file to Trash, given the Drive URL stored
- * on the ledger/event row. Safe to call with an empty/missing URL, and safe
- * if the file was already removed — never blocks the entry deletion itself.
+ * Moves previously-uploaded bill file(s) to Trash, given the Drive URL(s) stored on
+ * the ledger/event row. A row can hold several URLs (one per page of a multi-page
+ * bill), separated by whitespace/newlines. Safe to call with an empty value, and safe
+ * if a file was already removed — never blocks the entry deletion itself.
  */
 function deleteBillFileByUrl_(url) {
   if (!url) return;
-  try {
-    const match = String(url).match(/[-\w]{25,}/); // pulls the file ID out of the Drive URL
-    if (match) {
-      DriveApp.getFileById(match[0]).setTrashed(true);
+  String(url).split(/\s+/).forEach(u => {
+    try {
+      const match = u.match(/[-\w]{25,}/); // pulls the file ID out of the Drive URL
+      if (match) DriveApp.getFileById(match[0]).setTrashed(true);
+    } catch (err) {
+      // file already gone, or some other transient issue — not worth failing the delete over
     }
-  } catch (err) {
-    // file already gone, or some other transient issue — not worth failing the delete over
+  });
+}
+
+/**
+ * Works out the bill link(s) for an add/update request. The frontend uploads each
+ * page first (action uploadBillPage) and sends the resulting links as billFileUrls;
+ * a single inline billFileBase64 is still accepted for backward compatibility.
+ * Only files that live in this app's bill folder are accepted, so a request can't
+ * attach (or later trash) some unrelated Drive file.
+ * Returns { url: '<links joined by newline>', warning: '' }.
+ */
+function billFromBody_(body) {
+  if (Array.isArray(body.billFileUrls) && body.billFileUrls.length) {
+    try {
+      const folderId = getOrCreateBillFolder_().getId();
+      const clean = body.billFileUrls.map(u => String(u).trim()).filter(Boolean);
+      clean.forEach(u => {
+        const m = u.match(/[-\w]{25,}/);
+        if (!/^https:\/\/drive\.google\.com\//.test(u) || !m) throw new Error('Invalid bill link.');
+        const parents = DriveApp.getFileById(m[0]).getParents();
+        let inFolder = false;
+        while (parents.hasNext()) { if (parents.next().getId() === folderId) { inFolder = true; break; } }
+        if (!inFolder) throw new Error('Bill file is not in the bills folder.');
+      });
+      return { url: clean.join('\n'), warning: '' };
+    } catch (err) {
+      return { url: '', warning: err.message };
+    }
   }
+  if (body.billFileBase64) {
+    try {
+      return { url: saveBillFile_(body.billFileBase64, body.billFileName, body.billFileMimeType), warning: '' };
+    } catch (err) {
+      return { url: '', warning: err.message };
+    }
+  }
+  return { url: '', warning: '' };
 }
 
 /**
@@ -234,32 +271,40 @@ function doGet(e) {
         .filter(r => r.EventID === e.parameter.eventId && r.Type === 'Expense' && r.BillFileUrl)
         .sort((a, b) => new Date(a.Date) - new Date(b.Date));
 
-      const bills = billed.map(r => {
-        const base = { date: r.Date, description: r.Description || '', amount: r.Amount, url: r.BillFileUrl };
-        try {
-          const match = String(r.BillFileUrl).match(/[-\w]{25,}/);
-          if (!match) return Object.assign(base, { error: true });
-          const file = DriveApp.getFileById(match[0]);
-
-          let blob = null;
+      const bills = [];
+      billed.forEach(r => {
+        const urls = String(r.BillFileUrl).split(/\s+/).filter(Boolean);
+        urls.forEach((u, idx) => {
+          const base = {
+            date: r.Date, description: r.Description || '', amount: r.Amount, url: u,
+            page: idx + 1, pages: urls.length
+          };
           try {
-            blob = file.getThumbnail(); // works for images and PDFs (first page)
-          } catch (thumbErr) {
-            blob = null;
-          }
-          if (!blob) {
+            const match = u.match(/[-\w]{25,}/);
+            if (!match) { bills.push(Object.assign(base, { error: true })); return; }
+            const file = DriveApp.getFileById(match[0]);
             const mt = file.getMimeType();
-            if (mt && mt.indexOf('image/') === 0) blob = file.getBlob();
-          }
-          if (!blob) return Object.assign(base, { error: true });
 
-          return Object.assign(base, {
-            mimeType: blob.getContentType(),
-            base64: Utilities.base64Encode(blob.getBytes())
-          });
-        } catch (err) {
-          return Object.assign(base, { error: true });
-        }
+            let blob = null;
+            // images: full-resolution file (thumbnails are tiny). Files over ~3 MB fall
+            // back to the thumbnail so the response stays a sensible size.
+            if (mt && mt.indexOf('image/') === 0 && file.getSize() <= 3 * 1024 * 1024) {
+              blob = file.getBlob();
+            }
+            if (!blob) {
+              try { blob = file.getThumbnail(); } catch (thumbErr) { blob = null; } // PDFs (first page) / oversized images
+            }
+            if (!blob && mt && mt.indexOf('image/') === 0) blob = file.getBlob();
+            if (!blob) { bills.push(Object.assign(base, { error: true })); return; }
+
+            bills.push(Object.assign(base, {
+              mimeType: blob.getContentType(),
+              base64: Utilities.base64Encode(blob.getBytes())
+            }));
+          } catch (err) {
+            bills.push(Object.assign(base, { error: true }));
+          }
+        });
       });
 
       return jsonOut_({ ok: true, data: bills });
@@ -304,6 +349,32 @@ function doPost(e) {
 
     // everything below requires a valid session
     const session = requireSession_(body.token);
+
+    // One page (or one whole small file) of a bill. The frontend calls this once per
+    // page so no single request ever has to carry a large PDF.
+    if (action === 'uploadBillPage') {
+      if (!body.billFileBase64) return jsonOut_({ ok: false, error: 'No file data received.' });
+      try {
+        return jsonOut_({ ok: true, url: saveBillFile_(body.billFileBase64, body.billFileName, body.billFileMimeType) });
+      } catch (err) {
+        return jsonOut_({ ok: false, error: 'Could not save the file to Drive: ' + err.message });
+      }
+    }
+
+    // Cleans up pages that were uploaded but whose entry was never saved.
+    if (action === 'discardBillFiles') {
+      const folderId = getOrCreateBillFolder_().getId();
+      (body.urls || []).forEach(u => {
+        try {
+          const m = String(u).match(/[-\w]{25,}/);
+          if (!m) return;
+          const f = DriveApp.getFileById(m[0]);
+          const parents = f.getParents();
+          while (parents.hasNext()) { if (parents.next().getId() === folderId) { f.setTrashed(true); break; } }
+        } catch (err) { /* already gone */ }
+      });
+      return jsonOut_({ ok: true });
+    }
 
     if (action === 'changePassword') {
       const s = getOrCreateSheet_(SHEET_USERS, USER_HEADERS);
@@ -365,15 +436,10 @@ function doPost(e) {
       const id = Utilities.getUuid();
       let billFileUrl = '';
       let billUploadWarning = '';
-      if (body.type === 'Expense' && body.billStatus === 'With Bill' && body.billFileBase64) {
-        try {
-          billFileUrl = saveBillFile_(body.billFileBase64, body.billFileName, body.billFileMimeType);
-        } catch (fileErr) {
-          // don't fail the whole entry just because the file upload had an issue —
-          // but tell the caller so it isn't a silent, invisible failure
-          billFileUrl = '';
-          billUploadWarning = 'Entry saved, but the bill file could not be uploaded: ' + fileErr.message;
-        }
+      if (body.type === 'Expense' && body.billStatus === 'With Bill') {
+        const nb = billFromBody_(body);
+        billFileUrl = nb.url;
+        if (nb.warning) billUploadWarning = 'Entry saved, but the bill file could not be uploaded: ' + nb.warning;
       }
       const rowObj = {
         ID: id,
@@ -423,13 +489,14 @@ function doPost(e) {
           let billUploadWarning = '';
           const isExpense = body.type === 'Expense';
 
-          if (isExpense && body.billStatus === 'With Bill' && body.billFileBase64) {
-            // a new file was chosen — replace whatever was there before
-            if (billFileUrl) deleteBillFileByUrl_(billFileUrl);
-            try {
-              billFileUrl = saveBillFile_(body.billFileBase64, body.billFileName, body.billFileMimeType);
-            } catch (fileErr) {
-              billUploadWarning = 'Entry updated, but the new bill file could not be uploaded: ' + fileErr.message;
+          if (isExpense && body.billStatus === 'With Bill' && (body.billFileBase64 || (body.billFileUrls && body.billFileUrls.length))) {
+            // a new bill was supplied — replace whatever was there before (only once the new one is safely in place)
+            const nb = billFromBody_(body);
+            if (nb.url) {
+              if (billFileUrl) deleteBillFileByUrl_(billFileUrl);
+              billFileUrl = nb.url;
+            } else if (nb.warning) {
+              billUploadWarning = 'Entry updated, but the new bill file could not be uploaded: ' + nb.warning;
             }
           } else if (!isExpense || body.billStatus === 'Without Bill') {
             // no longer an expense, or explicitly marked without a bill — drop any old file
@@ -551,13 +618,10 @@ function doPost(e) {
       const id = Utilities.getUuid();
       let billFileUrl = '';
       let billUploadWarning = '';
-      if (body.type === 'Expense' && body.billStatus === 'With Bill' && body.billFileBase64) {
-        try {
-          billFileUrl = saveBillFile_(body.billFileBase64, body.billFileName, body.billFileMimeType);
-        } catch (fileErr) {
-          billFileUrl = '';
-          billUploadWarning = 'Entry saved, but the bill file could not be uploaded: ' + fileErr.message;
-        }
+      if (body.type === 'Expense' && body.billStatus === 'With Bill') {
+        const nb = billFromBody_(body);
+        billFileUrl = nb.url;
+        if (nb.warning) billUploadWarning = 'Entry saved, but the bill file could not be uploaded: ' + nb.warning;
       }
       const rowObj = {
         ID: id,
@@ -589,12 +653,14 @@ function doPost(e) {
           let billUploadWarning = '';
           const isExpense = body.type === 'Expense';
 
-          if (isExpense && body.billStatus === 'With Bill' && body.billFileBase64) {
-            if (billFileUrl) deleteBillFileByUrl_(billFileUrl);
-            try {
-              billFileUrl = saveBillFile_(body.billFileBase64, body.billFileName, body.billFileMimeType);
-            } catch (fileErr) {
-              billUploadWarning = 'Entry updated, but the new bill file could not be uploaded: ' + fileErr.message;
+          if (isExpense && body.billStatus === 'With Bill' && (body.billFileBase64 || (body.billFileUrls && body.billFileUrls.length))) {
+            // a new bill was supplied — replace whatever was there before (only once the new one is safely in place)
+            const nb = billFromBody_(body);
+            if (nb.url) {
+              if (billFileUrl) deleteBillFileByUrl_(billFileUrl);
+              billFileUrl = nb.url;
+            } else if (nb.warning) {
+              billUploadWarning = 'Entry updated, but the new bill file could not be uploaded: ' + nb.warning;
             }
           } else if (!isExpense || body.billStatus === 'Without Bill') {
             if (billFileUrl) {
